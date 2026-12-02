@@ -3,7 +3,7 @@
 
 ## 1. 阶段概述
 
-本阶段的目标是基于 Stage 01 已经完成的串口通信和基础控制功能，进一步完善 Yahboom JetCobot AI 机械臂的控制接口，验证六个关节的独立运动能力，并排查控制过程中发现的异常。
+本阶段基于 Stage 01 已经完成的串口通信和基础控制功能，进一步完善 Yahboom JetCobot AI 机械臂的控制接口，验证六个关节的独立运动能力，并排查控制过程中发现的异常。
 
 本阶段主要工作：
 
@@ -13,7 +13,9 @@
 4. 检查 SDK 的指令编码、数据传输和反馈解析机制。
 5. 排查 J4、J5、J6 正方向运动提前停止的问题。
 6. 检查伺服使能、控制器错误信息和编码器反馈。
-7. 为后续夹爪控制、运动学建模和 ROS 集成做好准备。
+7. 实现夹爪基本开合控制。
+8. 验证夹爪状态读取和运动状态反馈。
+9. 为后续运动学建模和 ROS 集成做好准备。
 
 本阶段仍然采用独立控制方式，不修改原厂 ROS 工作空间，也不进行 Go2 机器狗集成。
 
@@ -23,23 +25,29 @@
 
 ### 2.1 硬件
 
-- 机械臂：Yahboom JetCobot AI
-- 机械臂型号：myCobot 280 for Arduino
-- 自由度：6 DoF
-- 末端执行器：两指夹爪
-- 控制器：Jetson Nano B01
-- 通信接口：USB Serial
-- 串口设备：`/dev/ttyUSB0`
-- 波特率：1000000
+| Hardware | Configuration |
+|---|---|
+| Robotic Arm | Yahboom JetCobot AI |
+| Robot Model | myCobot 280 for Arduino |
+| Manufacturer | Elephant Robotics |
+| Degrees of Freedom | 6 |
+| End Effector | Two-finger gripper |
+| Main Controller | NVIDIA Jetson Nano B01 |
+| Power Supply | DC 12V, 60W |
+| Communication | USB Serial |
+| Serial Port | `/dev/ttyUSB0` |
+| Baudrate | `1000000` |
 
 ### 2.2 软件
 
-- OS：Ubuntu 18.04.6
-- Architecture：aarch64
-- Kernel：4.9.253-tegra
-- Python：3.6.9
-- ROS：Melodic
-- pymycobot：3.4.6
+| Component | Version / Configuration |
+|---|---|
+| Operating System | Ubuntu 18.04.6 LTS |
+| Kernel | Linux 4.9.253-tegra |
+| Architecture | aarch64 |
+| Python | 3.6.9 |
+| ROS | ROS Melodic |
+| pymycobot | 3.4.6 |
 
 ### 2.3 项目目录
 
@@ -177,7 +185,7 @@ Error: 0.86°
 
 反方向测试通过。
 
-需要注意：之后一次独立状态读取得到 J4 为 5.97°，期间角度变化原因尚未确认。
+需要注意：之后一次独立状态读取曾得到 J4 为 5.97°，期间角度变化原因尚未确认。
 
 ### 4.3 J5 测试记录
 
@@ -397,7 +405,7 @@ scripts/diagnose_servo_status.py
 READ_NEXT_ERROR = 21
 ```
 
-SDK 文档描述的状态：
+SDK 源码中涉及的状态映射：
 
 ```text
 0: No abnormality
@@ -582,9 +590,302 @@ MyCobot.send_angle()
 
 ---
 
-## 9. 当前阶段已完成的工作
+## 9. 夹爪控制接口验证
 
-### 9.1 已完成
+### 9.1 测试目的
+
+在完成 SDK 接口检查后，开始验证 myCobot 280 两指夹爪的基本控制能力。
+
+主要验证：
+
+- 夹爪开合控制指令；
+- 夹爪开合数值与实际动作之间的关系；
+- 夹爪反馈值读取；
+- 夹爪运动状态读取；
+- 运动结束后的反馈稳定性。
+
+### 9.2 SDK 接口检查
+
+检查了当前 `pymycobot 3.4.6` 中的夹爪接口。
+
+#### set_gripper_value()
+
+```python
+set_gripper_value(gripper_value, speed, gripper_type=None)
+```
+
+参数：
+
+| Parameter | Description |
+|---|---|
+| `gripper_value` | 夹爪控制值，范围 0–100 |
+| `speed` | 运动速度，范围 1–100 |
+| `gripper_type` | 夹爪类型，可选参数 |
+
+源码中可选类型：
+
+| Type | Description |
+|---|---|
+| 1 | Adaptive gripper |
+| 3 | Parallel gripper |
+| 4 | Flexible gripper |
+
+本项目当前按照原厂程序的调用方式，使用默认夹爪类型参数进行测试。
+
+#### get_gripper_value()
+
+读取夹爪当前反馈值。
+
+```python
+get_gripper_value(gripper_type=None)
+```
+
+当前实测能够返回数值型反馈。
+
+#### is_gripper_moving()
+
+读取夹爪运动状态：
+
+```text
+0: Not moving
+1: Moving
+-1: Error
+```
+
+#### set_gripper_state()
+
+接口形式：
+
+```python
+set_gripper_state(flag, speed, _type_1=None)
+```
+
+源码中定义：
+
+```text
+0: Open
+1: Close
+254: Release
+```
+
+本阶段的实际开合测试主要采用 `set_gripper_value()`，没有将 `set_gripper_state()` 作为主要测试接口。
+
+### 9.3 原厂程序检查
+
+检查了原厂文件：
+
+```text
+~/jetcobot_ws/src/jetcobot_utils/src/jetcobot_utils/grasp_controller.py
+```
+
+其中使用：
+
+```python
+def open_gripper(self, delay=0):
+    self.mc.set_gripper_value(100, 50)
+    if delay > 0:
+        sleep(delay)
+
+def close_gripper(self, delay=0):
+    self.mc.set_gripper_value(20, 50)
+    if delay > 0:
+        sleep(delay)
+```
+
+由原厂程序可以确认：
+
+- `set_gripper_value(100, 50)` 用于打开夹爪；
+- `set_gripper_value(20, 50)` 用于闭合夹爪。
+
+另外，原厂 `gripper_test.py` 也使用了：
+
+```python
+mc.set_gripper_value(100, 50)
+mc.set_gripper_value(40, 50)
+```
+
+本项目只检查了上述原厂源码，没有执行原厂抓取程序。
+
+### 9.4 初始状态读取
+
+创建并运行夹爪状态读取程序，得到：
+
+```text
+===== GRIPPER STATUS =====
+Gripper value: 43
+Gripper moving: 0
+Serial port closed.
+```
+
+说明当前能够正常读取夹爪反馈值和运动状态。
+
+### 9.5 夹爪打开测试
+
+测试程序：
+
+```text
+scripts/test_gripper_control.py
+```
+
+第一次小幅度打开测试：
+
+| Parameter | Value |
+|---|---:|
+| Initial Value | 43 |
+| Target Value | 50 |
+| Speed | 20 |
+| Final Value | 48 |
+
+测试输出：
+
+```text
+===== GRIPPER CONTROL TEST =====
+Initial value: 43
+Initial moving: 0
+Target value: 50
+Speed: 20
+
+Value: 45 | Moving: 1
+Value: 48 | Moving: 0
+Value: 48 | Moving: 0
+Value: 48 | Moving: 0
+
+RESULT: PASS
+Serial port closed.
+```
+
+随后再次执行相同测试：
+
+```text
+Initial value: 48
+Initial moving: 0
+Target value: 50
+Speed: 20
+
+Value: 48 | Moving: 0
+Value: 48 | Moving: 0
+Value: 48 | Moving: 0
+
+RESULT: PASS
+Serial port closed.
+```
+
+第二次测试反馈值没有发生变化，说明原测试程序的容差判据可能在没有实际运动时也判定 PASS。
+
+因此，后续调整了测试程序，增加实际反馈变化判据。
+
+### 9.6 夹爪打开方向验证
+
+将测试目标调整为：
+
+```python
+TARGET_VALUE = 60
+SPEED = 20
+```
+
+测试结果：
+
+```text
+===== GRIPPER MOVEMENT TEST =====
+Initial value: 48
+Initial moving: 0
+Target value: 60
+Speed: 20
+
+Value: 51 | Moving: 1
+Value: 58 | Moving: 0
+Value: 58 | Moving: 0
+Value: 58 | Moving: 0
+
+Initial value: 48
+Final value: 58
+Total feedback change: 10
+RESULT: PASS
+Serial port closed.
+```
+
+实际观察：夹爪有明显打开动作。
+
+测试结论：
+
+- 反馈值从 48 增加到 58；
+- `Moving` 从 0 变为 1，随后恢复为 0；
+- 实际夹爪出现明显打开动作；
+- 最终反馈值与目标值误差为 2。
+
+**Result: Gripper opening test passed.**
+
+### 9.7 夹爪闭合方向验证
+
+将测试目标调整为：
+
+```python
+TARGET_VALUE = 45
+SPEED = 20
+```
+
+测试结果：
+
+```text
+===== GRIPPER MOVEMENT TEST =====
+Initial value: 58
+Initial moving: 0
+Target value: 45
+Speed: 20
+
+Value: 57 | Moving: 1
+Value: 46 | Moving: 1
+Value: 46 | Moving: 0
+Value: 46 | Moving: 0
+Value: 46 | Moving: 0
+
+Initial value: 58
+Final value: 46
+Total feedback change: 12
+RESULT: PASS
+Serial port closed.
+```
+
+实际观察：夹爪有明显闭合动作。
+
+测试结论：
+
+- 反馈值从 58 降低到 46；
+- `Moving` 从 0 变为 1，随后恢复为 0；
+- 实际夹爪出现明显闭合动作；
+- 最终反馈值与目标值误差为 1。
+
+**Result: Gripper closing test passed.**
+
+### 9.8 夹爪控制阶段性结论
+
+目前已经验证：
+
+1. `get_gripper_value()` 能够读取夹爪反馈值。
+2. `is_gripper_moving()` 能够读取夹爪运动状态。
+3. `set_gripper_value()` 能够控制夹爪打开。
+4. `set_gripper_value()` 能够控制夹爪闭合。
+5. 反馈值增大对应本次实测的打开方向。
+6. 反馈值减小对应本次实测的闭合方向。
+7. 反馈值变化与实际观察到的夹爪动作基本一致。
+
+本阶段已经完成夹爪基本开合控制验证。
+
+但尚未验证：
+
+- 0 和 100 两个端点的实际运动范围；
+- 夹持力和不同物体负载下的表现；
+- 不同速度下的运动性能；
+- 重复开合定位精度；
+- 长时间运行稳定性。
+
+本阶段没有调用 `init_gripper()` 或 `set_gripper_calibration()`。
+
+---
+
+## 10. 当前阶段开发进度
+
+### 10.1 已完成
 
 - [x] 六轴角度读取接口检查。
 - [x] 六轴独立运动测试。
@@ -601,14 +902,20 @@ MyCobot.send_angle()
 - [x] 六轴编码器反馈读取。
 - [x] 单轴和批量编码器读取一致性检查。
 - [x] 原厂 ROS 与 MoveIt 配置检查。
+- [x] 夹爪控制接口源码检查。
+- [x] 夹爪初始状态读取。
+- [x] 夹爪小范围打开测试。
+- [x] 夹爪小范围闭合测试。
+- [x] 夹爪运动状态反馈验证。
 
-### 9.2 尚未完成
+### 10.2 尚未完成
 
 - [ ] J4–J6 正方向提前停止问题的根因定位。
 - [ ] J4–J6 正方向运动问题的修复和重新验证。
-- [ ] 两指夹爪控制接口验证。
-- [ ] 夹爪开合状态反馈测试。
-- [ ] 夹爪运动状态检查。
+- [ ] 夹爪完整行程测试。
+- [ ] 夹爪夹持力与负载测试。
+- [ ] 夹爪重复定位精度测试。
+- [ ] 完整控制 Driver 的接口整合。
 - [ ] 六轴多关节协调运动测试。
 - [ ] 完整控制接口异常处理和测试整理。
 
@@ -616,7 +923,7 @@ MyCobot.send_angle()
 
 ---
 
-## 10. 当前问题与风险记录
+## 11. 当前问题与风险记录
 
 | 编号 | 问题 | 当前状态 |
 |---|---|---|
@@ -625,8 +932,9 @@ MyCobot.send_angle()
 | P03 | J6 正方向运动提前停止 | 未解决 |
 | P04 | 编码器原始值与机械角度换算关系未知 | 待研究 |
 | P05 | 伺服内部反馈及保护机制尚未完全明确 | 待研究 |
-| P06 | 夹爪控制尚未完成验证 | 待测试 |
-| P07 | 多关节协调控制尚未完成验证 | 待测试 |
+| P06 | 夹爪完整开合行程尚未验证 | 待测试 |
+| P07 | 夹爪夹持力和负载能力尚未验证 | 待测试 |
+| P08 | 多关节协调控制尚未完成验证 | 待测试 |
 
 ### 安全注意事项
 
@@ -637,36 +945,41 @@ MyCobot.send_angle()
 5. 不进行 J4–J6 多关节协调运动。
 6. 不随意调用伺服校准接口。
 7. 不调用 `set_servo_calibration()` 或其他会修改零点的接口。
-8. 不修改原厂 ROS 工作空间中的控制程序。
+8. 不随意调用 `set_gripper_calibration()`。
+9. 不在夹爪运动时用手阻挡或接触夹爪。
+10. 不随意调用 `init_gripper()`。
+11. 不修改原厂 ROS 工作空间中的控制程序。
 
 ---
 
-## 11. 下一步开发计划
+## 12. 下一步开发计划
 
-完成本阶段记录后，继续按以下顺序推进。
+### Step 1：完善机械臂控制 Driver
 
-### Step 1：夹爪控制
+将已经验证的功能逐步整合到自主 Driver 中：
 
-基于当前 SDK 接口检查结果，验证：
+- 六轴角度读取；
+- 单关节运动控制；
+- 关节限位检查；
+- 运动状态读取；
+- 夹爪开合控制；
+- 夹爪状态读取；
+- 异常处理与超时机制。
 
-```python
-set_gripper_value()
-get_gripper_value()
-set_gripper_state()
-is_gripper_moving()
-```
+### Step 2：继续排查 J4–J6 正方向异常
 
-先确认当前两指夹爪的类型，再进行小范围、低风险测试。
+结合编码器反馈、伺服内部状态和机械结构资料，进一步分析 J4–J6 正方向提前停止问题。
 
-`init_gripper()` 和 `set_gripper_calibration()` 不作为普通开合测试的一部分，不随意调用。
+在根因确认和修复之前，不进行重复正方向运动测试或多关节协调运动。
 
-### Step 2：完善控制 Driver
+### Step 3：完善夹爪控制
 
-将已验证的六轴控制、状态读取和夹爪控制接口逐步整理到自主 Driver 中。
+在现有开合测试基础上，逐步验证：
 
-### Step 3：多关节协调控制
-
-在 J4–J6 异常解决并验证之前，不进行该项测试。
+- 更大范围的开合行程；
+- 夹爪不同速度下的动作表现；
+- 反馈值与实际开合程度的关系；
+- 夹持负载和重复定位表现。
 
 ### Step 4：进入 Stage 03
 
@@ -681,22 +994,25 @@ is_gripper_moving()
 
 ---
 
-## 12. 阶段总结
+## 13. 阶段总结
 
-Stage 02 已经完成了六轴独立运动测试和较为系统的底层诊断。
+Stage 02 已经完成了六轴独立运动测试、底层控制接口排查和夹爪基本开合控制验证。
 
-测试确认：
+目前测试确认：
 
 - J1、J2、J3 正反方向小范围运动正常；
 - J4、J5、J6 反方向小范围运动正常；
 - J4、J5、J6 正方向运动存在提前停止现象；
 - 控制器连接、电源、伺服使能和错误诊断接口没有报告异常；
 - 编码器单轴和批量读取结果一致；
-- SDK 源码检查尚未发现明显的 J4–J6 特殊指令编码问题。
+- SDK 源码检查尚未发现明显的 J4–J6 特殊指令编码问题；
+- 夹爪打开和闭合控制均已完成实际动作验证；
+- 夹爪反馈值变化与实际开合动作基本一致。
 
-目前尚未完成夹爪控制和多关节协调控制，J4–J6 正方向异常也没有找到根本原因。
+目前尚未完成 J4–J6 正方向异常的根因定位和修复，也尚未完成夹爪完整行程、负载及重复定位测试。
+
+多关节协调控制仍未开展。
 
 **因此，Stage 02 当前属于部分完成状态。**
 
-本阶段形成的测试记录和源码排查结果将作为后续夹爪控制、运动学建模及整机集成的基础。
-
+本阶段形成的测试记录、源码排查结果和夹爪控制接口验证结果，将作为后续运动学建模、控制接口整合及整机集成的基础。
